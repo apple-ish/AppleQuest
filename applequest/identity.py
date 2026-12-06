@@ -27,11 +27,20 @@ DESKTOP_USER_AGENT = (
 )
 ANDROID_USER_AGENT = "Discord-Android/316011;RNA"
 
-FALLBACK_BUILD_NUMBER = 539951
+FALLBACK_BUILD_NUMBER = 686755
 FALLBACK_NATIVE_BUILD_NUMBER = 81687
 
 _ASSET_RE = re.compile(r"assets/web\.([0-9a-f]+)\.js")
-_BUILD_RE = re.compile(r'buildNumber["\s:]+["\s]*(\d{5,7})')
+# The build number moved deeper into the bundle as Discord's JS grew, and it is
+# spelled two ways: buildNumber:"686755" and parseInt("686755",10) inside the
+# client_build_number assignment. Try both, in that order.
+_BUILD_PATTERNS = (
+    re.compile(r'buildNumber["\s:]+["\s]*(\d{5,7})'),
+    re.compile(r'parseInt\("(\d{5,7})"\s*,\s*10\)[^;]{0,80}?client_build_number'),
+)
+# The bundle is ~13 MB; the old 2 MB cap silently missed the build number and
+# left every request advertising an ancient client.
+MAX_SCRIPT_BYTES = 32 * 1024 * 1024
 
 
 def _super_properties(properties: dict) -> str:
@@ -72,10 +81,13 @@ class Identity:
             f"https://discord.com/assets/web.{match.group(1)}.js",
             headers={"User-Agent": DESKTOP_USER_AGENT},
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            script = resp.read(2_000_000).decode("utf-8", "replace")
-        build = _BUILD_RE.search(script)
-        return int(build.group(1)) if build else None
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            script = resp.read(MAX_SCRIPT_BYTES).decode("utf-8", "replace")
+        for pattern in _BUILD_PATTERNS:
+            build = pattern.search(script)
+            if build:
+                return int(build.group(1))
+        return None
 
     # -- identities ---------------------------------------------------------
 
