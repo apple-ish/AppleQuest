@@ -63,6 +63,32 @@ def guard_account_state(payload: Any = None, api: DiscordAPI | None = None) -> N
         )
 
 
+def check_token(api: DiscordAPI, notify_url: str | None = None) -> None:
+    """Fail fast, and loudly, when Discord rejects the token itself.
+
+    A 401 on /users/@me means the credential is dead (signed out elsewhere,
+    rotated, or the account is disabled/flagged), not that quest automation
+    broke. Without this check the run dies at the first quest request and CI
+    goes red with a message that points at the quest code instead.
+    """
+    try:
+        api.get("/users/@me")
+    except ApiError as err:
+        if err.status != 401:
+            return
+        print("[!] Discord rejected the token on /users/@me - the credential is dead,")
+        print("    not the quest code. User tokens rotate when the account signs out")
+        print("    elsewhere, and a disabled or flagged account answers 401 to everything.")
+        print("    Set a fresh TOKEN secret from a logged-in discord.com session.")
+        if notify_url:
+            webhook_post(
+                notify_url,
+                "AppleQuest could not run: Discord rejected the token (401 on /users/@me).\n"
+                "Set a fresh TOKEN secret - nothing was completed.",
+            )
+        raise SystemExit("[!] invalid Discord token")
+
+
 def print_quests(quests: list[Quest]) -> None:
     if not quests:
         print("[i] no quests returned for this account")
@@ -79,6 +105,8 @@ def ensure_enrolled(api: DiscordAPI, quest: Quest) -> bool:
     try:
         api.enroll(quest.id, quest.sealed_blob, quest.raw_blob, mobile=mobile)
     except ApiError as err:
+        if err.status == 401:
+            raise
         if err.skippable:
             print(f"    [!] enrollment rejected ({err.message}) - skipping quest")
             return False
@@ -206,6 +234,8 @@ def run(
     max_quests: int = 3,
     only_video: bool = False,
 ) -> None:
+    check_token(api, notify_url)
+
     print("[*] fetching quests...")
     try:
         quests = fetch_quests(api)
@@ -265,15 +295,28 @@ def run(
 
     results: dict[str, bool] = {}
     for quest in selected:
-        results[quest.name] = run_quest(
-            api,
-            quest,
-            claim_mode,
-            games_dir,
-            game_mode=game_mode,
-            experimental_activity=experimental_activity,
-            notify_url=notify_url,
-        )
+        try:
+            results[quest.name] = run_quest(
+                api,
+                quest,
+                claim_mode,
+                games_dir,
+                game_mode=game_mode,
+                experimental_activity=experimental_activity,
+                notify_url=notify_url,
+            )
+        except ApiError as err:
+            if err.status != 401:
+                raise
+            print("\n[!] Discord rejected the token in the middle of the run (401).")
+            print("    It was valid at the start, so it was revoked or the account was")
+            print("    acted on while AppleQuest was running. Stopping.")
+            if notify_url:
+                webhook_post(
+                    notify_url,
+                    "AppleQuest stopped: Discord started rejecting the token (401) mid-run.",
+                )
+            raise SystemExit("[!] token revoked during the run")
         if ci and quest is not selected[-1]:
             gap = random.uniform(600.0, 2700.0) if human else random.uniform(30.0, 90.0)
             print(f"    [i] waiting {gap / 60:.0f} min before the next quest")

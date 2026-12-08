@@ -41,6 +41,8 @@ def run_video(api: DiscordAPI, quest: Quest, task: Task) -> bool:
         try:
             response = api.video_progress(quest.id, timestamp)
         except ApiError as err:
+            if err.status == 401:
+                raise
             if err.skippable:
                 print(f"    [!] quest rejected progress ({err.message}), skipping")
                 return False
