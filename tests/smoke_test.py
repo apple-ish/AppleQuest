@@ -131,6 +131,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/v10/users/@me":
+            if self.headers.get("Authorization") == "dead-token":
+                return self._send({"message": "401: Unauthorized", "code": 0}, status=401)
+            return self._send({"id": "1", "username": "tester"})
         if parsed.path == "/api/v10/quests/@me" and not STATE["fallback_mode"]:
             STATE["game_polls"] += 1
             return self._send(quests_payload())
@@ -298,6 +302,33 @@ data = api.get_quests()
 check("404 falls back to /users/@me/quests", isinstance(data, list) and len(data) == 6)
 STATE["fallback_mode"] = False
 
+# ---- dead token: preflight aborts and tells the webhook ------------------------
+print("== dead token preflight")
+STATE["webhook_posts"] = []
+dead_api = DiscordAPI("dead-token", base_url=f"http://127.0.0.1:{port}/api/v10", identity=identity)
+dead_out = io.StringIO()
+dead_exit = False
+try:
+    with contextlib.redirect_stdout(dead_out):
+        runner_mod.run(
+            dead_api,
+            list_only=True,
+            run_all=False,
+            claim_mode=CLAIM_NEVER,
+            games_dir=GAMES_DIR,
+            dump_path=None,
+            ci=True,
+            notify_url=f"http://127.0.0.1:{port}/api/webhooks/WHID/WHTOKEN",
+        )
+except SystemExit:
+    dead_exit = True
+check("dead token aborts the run", dead_exit)
+check("dead token message names the credential", "rejected the token" in dead_out.getvalue(),
+      f"out={dead_out.getvalue()!r}")
+check("dead token failure posted to the webhook",
+      any("rejected the token" in c for c in STATE["webhook_posts"]),
+      f"posts={STATE['webhook_posts']}")
+
 
 class FakeTime:
     """Replaces a module's `time` reference: sleep is instant, clocks real.
@@ -318,6 +349,7 @@ runner_mod.time = FakeTime()
 # ---- local flow: client-mode game + android enroll + console heartbeat -------
 print("== local flow (client-mode game, android enroll, console heartbeat)")
 game_mod.stub.discord_running = lambda: True
+STATE["webhook_posts"] = []
 
 stdout = io.StringIO()
 with contextlib.redirect_stdout(stdout):

@@ -62,6 +62,8 @@ def run_game_rest(api: DiscordAPI, quest: Quest, task: Task) -> bool:
         try:
             status = api.heartbeat(quest.id, task.app_id, terminal=False)
         except ApiError as err:
+            if err.status == 401:
+                raise
             if err.skippable:
                 print(f"    [!] quest rejected heartbeats ({err.message}), skipping")
                 return False
@@ -120,6 +122,8 @@ def run_activity(api: DiscordAPI, quest: Quest, task: Task) -> bool:
         try:
             status = api.heartbeat_stream(quest.id, ACTIVITY_STREAM_KEY, terminal=False)
         except ApiError as err:
+            if err.status == 401:
+                raise
             if err.skippable:
                 print(f"    [!] activity heartbeats rejected ({err.message})")
                 print("        (expected on non-video activity quests - the backend")
