@@ -1,9 +1,10 @@
-﻿"""End-to-end smoke test for AppleQuest against a mock Discord API.
+﻿"""End-to-end smoke test for Orbital against a mock Discord API.
 
 Covers: model parsing, /quests/@me 404 fallback, the local interactive flow
 (dummy-exe client mode for game quests, real process launch), the CI flow
 (REST heartbeats, headless, webhook notifications), Android-identity
-enrollment for mobile-only video quests, and console-task heartbeats.
+enrollment for mobile-only video quests, console-task heartbeats, the daily
+quest cooldown and the per-run completion cap.
 """
 
 import base64
@@ -23,10 +24,10 @@ sys.path.insert(0, str(PROJECT))
 TMP = Path(tempfile.mkdtemp(prefix="aq_smoke_"))
 GAMES_DIR = TMP / "games"
 
-from applequest import models, stub, video as video_mod, game as game_mod, runner as runner_mod  # noqa: E402
-from applequest.api import DiscordAPI  # noqa: E402
-from applequest.identity import ANDROID_USER_AGENT, DESKTOP_USER_AGENT, Identity  # noqa: E402
-from applequest.runner import CLAIM_AUTO, CLAIM_NEVER  # noqa: E402
+from orbital import models, stub, video as video_mod, game as game_mod, runner as runner_mod  # noqa: E402
+from orbital.api import DiscordAPI  # noqa: E402
+from orbital.identity import ANDROID_USER_AGENT, DESKTOP_USER_AGENT, Identity  # noqa: E402
+from orbital.runner import CLAIM_AUTO, CLAIM_NEVER  # noqa: E402
 
 STATE = {
     "video_progress": 0.0,
@@ -40,6 +41,8 @@ STATE = {
     "app_calls": [],
     "webhook_posts": [],
     "fallback_mode": False,
+    "block_until": None,
+    "enroll_error": False,
 }
 
 VIDEO_KEYS = {"q1": ("WATCH_VIDEO", 15.0), "q5": ("WATCH_VIDEO_ON_MOBILE", 12.0)}
@@ -129,6 +132,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _quests_reply(self):
+        payload = quests_payload()
+        if STATE["block_until"]:
+            return {"quests": payload, "quest_enrollment_blocked_until": STATE["block_until"]}
+        return payload
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/v10/users/@me":
@@ -137,7 +146,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send({"id": "1", "username": "tester"})
         if parsed.path == "/api/v10/quests/@me" and not STATE["fallback_mode"]:
             STATE["game_polls"] += 1
-            return self._send(quests_payload())
+            return self._send(self._quests_reply())
         if parsed.path == "/api/v10/users/@me/quests":
             STATE["game_polls"] += 1
             return self._send(quests_payload())
@@ -160,6 +169,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path.endswith("/enroll"):
             STATE["enrolls"].append((parts[4], body, ua))
+            if STATE["enroll_error"]:
+                if not STATE["block_until"]:
+                    STATE["block_until"] = time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 23 * 3600)
+                    )
+                return self._send({"message": "Unknown quest", "code": 260008}, status=404)
             return self._send({})
         if parsed.path.endswith("/video-progress"):
             quest_id = parts[4]
@@ -435,7 +450,7 @@ check("CI never claimed", STATE["claims"] == [], f"claims={STATE['claims']}")
 check("CI unclaimed message shown", "reward left unclaimed" in ci_out)
 check("webhook notified per completed quest", sum(1 for c in STATE["webhook_posts"] if "Quest completed" in c) >= 4,
       f"posts={STATE['webhook_posts']}")
-check("webhook summary sent", any("AppleQuest run finished: 4/6 completed" in c for c in STATE["webhook_posts"]),
+check("webhook summary sent", any("Orbital run finished: 4/6 completed" in c for c in STATE["webhook_posts"]),
       f"posts={STATE['webhook_posts']}")
 check("CI ran headless without prompts", "run which quests" not in ci_out)
 
@@ -492,6 +507,8 @@ def reset_run_state():
     STATE["heartbeats"] = []
     STATE["app_calls"] = []
     STATE["webhook_posts"] = []
+    STATE["block_until"] = None
+    STATE["enroll_error"] = False
 
 
 # day-off: random() < skip_chance means do nothing
@@ -560,6 +577,7 @@ runner_mod.time = real_runner_time
 # ---- video-only mode (the MODE=1 secret) --------------------------------------
 print("== video-only mode (MODE=1)")
 reset_run_state()
+runner_mod.time = FakeTime()
 stdout = io.StringIO()
 with contextlib.redirect_stdout(stdout):
     runner_mod.run(
@@ -580,6 +598,91 @@ check("video-only sent no heartbeats", STATE["heartbeats"] == [], f"heartbeats={
 check("video-only mode announced", "video-only mode: keeping 2 of 6 quest(s)" in video_only_out,
       "message missing")
 check("video-only summary 2/2", "2/2 completed" in video_only_out)
+
+# ---- daily cooldown: Discord's enrollment block stops the run cleanly -------
+print("== daily quest cooldown")
+runner_mod.time = FakeTime()
+reset_run_state()
+runner_mod.time = FakeTime()
+STATE["block_until"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 23 * 3600))
+stopped = False
+stdout = io.StringIO()
+with contextlib.redirect_stdout(stdout):
+    try:
+        runner_mod.run(
+            api,
+            list_only=False,
+            run_all=True,
+            claim_mode=CLAIM_NEVER,
+            games_dir=GAMES_DIR,
+            dump_path=None,
+            ci=True,
+            notify_url=webhook_url,
+            only_video=True,
+        )
+    except SystemExit:
+        stopped = True
+cooldown_out = stdout.getvalue()
+check("cooldown is not treated as an error", not stopped)
+check("cooldown: no enrollments attempted", STATE["enrolls"] == [], f"enrolls={STATE['enrolls']}")
+check("cooldown: reason printed", "cooldown is on" in cooldown_out, cooldown_out)
+check("cooldown: webhook told", any("cooldown is on" in c for c in STATE["webhook_posts"]),
+      f"posts={STATE['webhook_posts']}")
+
+# ---- cooldown hit mid-run: stop after the first refused enrollment -----------
+print("== cooldown hit mid-run (404 code 260008)")
+reset_run_state()
+runner_mod.time = FakeTime()
+STATE["enroll_error"] = True
+stdout = io.StringIO()
+with contextlib.redirect_stdout(stdout):
+    runner_mod.run(
+        api,
+        list_only=False,
+        run_all=True,
+        claim_mode=CLAIM_NEVER,
+        games_dir=GAMES_DIR,
+        dump_path=None,
+        ci=True,
+        notify_url=webhook_url,
+        only_video=True,
+    )
+mid_out = stdout.getvalue()
+STATE["enroll_error"] = False
+STATE["block_until"] = None
+check("mid-run cooldown: stopped after one refused enrollment", len(STATE["enrolls"]) == 1,
+      f"enrolls={STATE['enrolls']}")
+check("mid-run cooldown: message names the cooldown", "cooldown is on" in mid_out, mid_out)
+check("mid-run cooldown: no progress was faked after it", STATE["video_posts"] == [],
+      f"posts={STATE['video_posts']}")
+
+# ---- per-run completion cap -------------------------------------------------
+print("== completion cap")
+reset_run_state()
+runner_mod.time = FakeTime()
+stdout = io.StringIO()
+with contextlib.redirect_stdout(stdout):
+    runner_mod.run(
+        api,
+        list_only=False,
+        run_all=True,
+        claim_mode=CLAIM_NEVER,
+        games_dir=GAMES_DIR,
+        dump_path=None,
+        ci=True,
+        notify_url=webhook_url,
+        max_completions=2,
+    )
+cap_out = stdout.getvalue()
+check("completion cap: stopped after 2 completions", "2/2 completed" in cap_out, cap_out)
+check("completion cap: only 2 quests touched", len(STATE["enrolls"]) <= 2,
+      f"enrolls={STATE['enrolls']}")
+check("completion cap: reason printed", "completion cap reached" in cap_out, cap_out)
+check("completion cap: webhook summary carries the reason",
+      any("completion cap reached" in c for c in STATE["webhook_posts"]),
+      f"posts={STATE['webhook_posts']}")
+
+runner_mod.time = real_runner_time
 
 server.shutdown()
 print()

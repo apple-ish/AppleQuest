@@ -234,7 +234,7 @@ def run_game_client(api: DiscordAPI, quest: Quest, task: Task, games_dir: Path) 
                     print("    [!] Discord is not crediting play time for the fake process.")
                     print("        Checks: is the quest visible in your Quests page? Is the game")
                     print("        listed under Settings > Registered Games? Try joining the quest")
-                    print("        in Discord, then rerun AppleQuest.")
+                    print("        in Discord, then rerun Orbital.")
                     break
     finally:
         stub.stop(proc)

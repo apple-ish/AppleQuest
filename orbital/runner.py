@@ -4,6 +4,14 @@ Two faces:
 - local (interactive): list quests, pick which to run, confirm claims
 - CI (GitHub Actions, --ci or GITHUB_ACTIONS=true): headless, runs every
   eligible quest sequentially, notifies a webhook, never prompts
+
+Discord caps how many quests an account may accept per day. When the cap is
+hit the account enters a cooldown (usually 24 hours, counted from the
+completion that reached the cap). During the cooldown every new enrollment is
+refused with 404 code 260008 ("Unknown quest"), and GET /quests/@me carries
+`quest_enrollment_blocked_until`. The runner reads that field before and
+during a run, and stops quietly when the cooldown is on: a cooldown is normal
+behaviour, not a failure.
 """
 
 from __future__ import annotations
@@ -11,6 +19,7 @@ from __future__ import annotations
 import json
 import random
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +33,15 @@ CLAIM_ASK = "ask"
 CLAIM_AUTO = "auto"
 CLAIM_NEVER = "never"
 
+# Discord lets most accounts accept three quests per day before the cooldown.
+DAILY_COMPLETION_CAP = 3
+# Space completions out; the real client never finishes two quests back to back.
+COMPLETION_SPACING = (240.0, 360.0)
+# Discord error codes that mean "this enrollment cannot work":
+# 260008 unknown quest (also the answer while an enrollment cooldown is on),
+# 260000 the user is not enrolled in the quest.
+ENROLL_DEAD_CODES = {260000, 260008}
+
 
 def _fmt_left(quest: Quest) -> str:
     if quest.expires_at is None:
@@ -36,8 +54,40 @@ def _fmt_left(quest: Quest) -> str:
     return f"{hours}h{minutes:02d}m left" if hours else f"{minutes}m left"
 
 
-def fetch_quests(api: DiscordAPI) -> list[Quest]:
-    payload = api.get_quests()
+def _seconds_left(value: Any) -> float | None:
+    """Seconds until an ISO timestamp from Discord, or None if unreadable."""
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.timestamp() - time.time()
+
+
+def cooldown_notice(until: Any) -> str:
+    left = _seconds_left(until)
+    if left is None:
+        window = f"until {until}"
+    elif left <= 0:
+        window = "the window has just ended"
+    else:
+        window = f"about {left / 3600:.1f}h left, until {until}"
+    return (
+        f"[i] Discord's daily quest cooldown is on ({window}).\n"
+        "    The account reached its quest limit for today, so new enrollments\n"
+        "    answer 404 'Unknown quest'. Nothing to fix: wait for the cooldown,\n"
+        "    then run again. Rewards for quests that are already complete can\n"
+        "    still be claimed in the Discord app."
+    )
+
+
+def quests_from_payload(payload: Any) -> list[Quest]:
     if isinstance(payload, dict):
         items = payload.get("quests") or payload.get("items") or []
     elif isinstance(payload, list):
@@ -47,20 +97,34 @@ def fetch_quests(api: DiscordAPI) -> list[Quest]:
     return [parse_quest(raw) for raw in items if isinstance(raw, dict)]
 
 
+def fetch_quests(api: DiscordAPI) -> list[Quest]:
+    return quests_from_payload(api.get_quests())
+
+
 def guard_account_state(payload: Any = None, api: DiscordAPI | None = None) -> None:
+    """Stop hard when Discord suspended quest access for the account.
+
+    An enrollment cooldown is not an enforcement signal - it is the normal
+    daily limit - so it is handled separately by `cooldown_until`.
+    """
     if payload is None and api is not None:
         payload = api.get_quests()
-    enrollment_blocked, access_suspended = find_account_blocks(payload)
+    _, access_suspended = find_account_blocks(payload)
     if access_suspended:
         raise SystemExit(
             f"[!] Discord has suspended quest access on this account until {access_suspended}.\n"
             "    That is an enforcement signal - do not keep automating quests on it."
         )
-    if enrollment_blocked:
-        raise SystemExit(
-            f"[!] Discord has blocked new quest enrollment on this account until {enrollment_blocked}.\n"
-            "    That is an enforcement signal - do not keep automating quests on it."
-        )
+
+
+def cooldown_until(api: DiscordAPI) -> str | None:
+    """Re-read /quests/@me and return the enrollment cooldown end, if any."""
+    try:
+        payload = api.get_quests()
+    except ApiError:
+        return None
+    blocked, _ = find_account_blocks(payload)
+    return blocked
 
 
 def check_token(api: DiscordAPI, notify_url: str | None = None) -> None:
@@ -83,7 +147,7 @@ def check_token(api: DiscordAPI, notify_url: str | None = None) -> None:
         if notify_url:
             webhook_post(
                 notify_url,
-                "AppleQuest could not run: Discord rejected the token (401 on /users/@me).\n"
+                "Orbital could not run: Discord rejected the token (401 on /users/@me).\n"
                 "Set a fresh TOKEN secret - nothing was completed.",
             )
         raise SystemExit("[!] invalid Discord token")
@@ -107,6 +171,10 @@ def ensure_enrolled(api: DiscordAPI, quest: Quest) -> bool:
     except ApiError as err:
         if err.status == 401:
             raise
+        code = err.body.get("code") if isinstance(err.body, dict) else None
+        if code in ENROLL_DEAD_CODES:
+            print(f"    [!] enrollment refused ({err.message}) - skipping quest")
+            return False
         if err.skippable:
             print(f"    [!] enrollment rejected ({err.message}) - skipping quest")
             return False
@@ -233,24 +301,26 @@ def run(
     skip_chance: float = 0.2,
     max_quests: int = 3,
     only_video: bool = False,
+    max_completions: int = 0,
 ) -> None:
     check_token(api, notify_url)
 
     print("[*] fetching quests...")
     try:
-        quests = fetch_quests(api)
+        payload = api.get_quests()
     except ApiError as err:
         if err.status == 401:
             raise SystemExit("[!] 401 Unauthorized - the token is wrong or expired")
         raise SystemExit(f"[!] could not fetch quests: {err.message}")
 
+    quests = quests_from_payload(payload)
+
     if dump_path:
-        payload = api.get_quests()
         dump_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         print(f"[i] raw quest JSON saved to {dump_path}")
 
     try:
-        guard_account_state(api=api)
+        guard_account_state(payload)
     except SystemExit:
         raise
     except ApiError:
@@ -259,17 +329,25 @@ def run(
     print(f"[i] {len(quests)} quest(s) on this account:\n")
     print_quests(quests)
 
+    blocked, _ = find_account_blocks(payload)
+    if blocked:
+        notice = cooldown_notice(blocked)
+        print("\n" + notice)
+        if notify_url:
+            webhook_post(notify_url, notice.replace("[i] ", ""))
+        return
+
     if list_only:
         return
     if not quests:
         if ci and notify_url:
-            webhook_post(notify_url, "AppleQuest run: no quests on this account.")
+            webhook_post(notify_url, "Orbital run: no quests on this account.")
         return
 
     if human and ci and skip_chance > 0 and random.random() < skip_chance:
         print("[i] human mode: taking a day off - nothing will be done today")
         if notify_url:
-            webhook_post(notify_url, "AppleQuest: taking a day off today.")
+            webhook_post(notify_url, "Orbital: taking a day off today.")
         return
 
     if ci or run_all:
@@ -294,9 +372,11 @@ def run(
         return
 
     results: dict[str, bool] = {}
+    completed = 0
+    stopped: str | None = None
     for quest in selected:
         try:
-            results[quest.name] = run_quest(
+            ok = run_quest(
                 api,
                 quest,
                 claim_mode,
@@ -310,15 +390,35 @@ def run(
                 raise
             print("\n[!] Discord rejected the token in the middle of the run (401).")
             print("    It was valid at the start, so it was revoked or the account was")
-            print("    acted on while AppleQuest was running. Stopping.")
+            print("    acted on while Orbital was running. Stopping.")
             if notify_url:
                 webhook_post(
                     notify_url,
-                    "AppleQuest stopped: Discord started rejecting the token (401) mid-run.",
+                    "Orbital stopped: Discord started rejecting the token (401) mid-run.",
                 )
             raise SystemExit("[!] token revoked during the run")
+        results[quest.name] = ok
+        if ok:
+            completed += 1
+
+        if max_completions and completed >= max_completions:
+            stopped = (
+                f"[i] completion cap reached ({completed} quest(s) today). Stopping here on\n"
+                "    purpose: Discord starts its quest cooldown once the daily limit is hit,\n"
+                "    and further enrollments would only answer 404 'Unknown quest'."
+            )
+            print("\n" + stopped)
+            break
+
+        if not ok:
+            blocked = cooldown_until(api)
+            if blocked:
+                stopped = cooldown_notice(blocked)
+                print("\n" + stopped)
+                break
+
         if ci and quest is not selected[-1]:
-            gap = random.uniform(600.0, 2700.0) if human else random.uniform(30.0, 90.0)
+            gap = random.uniform(600.0, 2700.0) if human else random.uniform(*COMPLETION_SPACING)
             print(f"    [i] waiting {gap / 60:.0f} min before the next quest")
             time.sleep(gap)
 
@@ -327,6 +427,8 @@ def run(
     for name, ok in results.items():
         print(f"    {'[+]' if ok else '[-]'} {name}")
     if ci and notify_url:
-        lines = [f"AppleQuest run finished: {done}/{len(results)} completed."]
+        lines = [f"Orbital run finished: {done}/{len(results)} completed."]
         lines += [f"{'+ ' if ok else '- '}{name}" for name, ok in results.items()]
+        if stopped:
+            lines.append(stopped.replace("[i] ", "").replace("\n    ", " ").replace("\n", " "))
         webhook_post(notify_url, "\n".join(lines))

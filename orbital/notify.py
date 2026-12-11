@@ -14,7 +14,7 @@ def webhook_post(url: str | None, content: str) -> bool:
         url,
         data=data,
         method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "AppleQuest"},
+        headers={"Content-Type": "application/json", "User-Agent": "Orbital"},
     )
     try:
         with urllib.request.urlopen(req, timeout=15):

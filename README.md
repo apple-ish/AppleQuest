@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🍎 AppleQuest
+# 🛰️ Orbital
 
 *completes discord quests automatically — no game downloads, no pc required*
 
@@ -16,18 +16,17 @@
 
 > [!WARNING]
 > This is a selfbot: it automates your Discord **user account**, which violates
-> the [Discord Terms of Service](https://discord.com/terms). Discord has been
-> enforcing against quest automation since **April 2026** and can warn or
-> suspend accounts that use it. Use an account you can afford to lose.
-> Running it on GitHub Actions also technically violates GitHub's
+> the [Discord Terms of Service](https://discord.com/terms). Discord enforces
+> against quest automation and can warn or suspend accounts that use it. Use an
+> account you can afford to lose. Running it on GitHub Actions also technically
+> violates GitHub's
 > [Acceptable Use Policy](https://docs.github.com/en/site-policy/acceptable-use-policies/github-acceptable-use-policies).
 
 ---
 
-## 🍏 quick start (github — works from android)
+## 🚀 quick start (github — works from android)
 
-**1. fork this repo** (button top-right of
-[apple-ish/AppleQuest](https://github.com/apple-ish/AppleQuest))
+**1. fork this repo** (button top-right of the repository page)
 
 **2. add your token:** your fork → **settings** → **secrets and variables** →
 **actions** → **new repository secret**:
@@ -38,6 +37,7 @@
 | `MODE` | — | set to `1` to **only do video quests** (safest mode) |
 | `WEBHOOK_URL` | — | get a discord dm/notification when quests finish |
 | `AUTO_CLAIM` | — | set to `1` to auto-claim rewards (can hit a captcha) |
+| `DAILY_CAP` | — | stop after N completions in one run (default `3`) |
 
 > [!NOTE]
 > GitHub **never copies secrets when a repo is forked** — you must add them
@@ -52,7 +52,7 @@ done. it runs once a day automatically, or trigger it anytime:
 - claim your rewards manually in the discord app (quests page) — safer that way
 - if scheduled runs stop after ~60 days of no commits: push any tiny commit
 
-### 🍎 getting your token
+### 🔑 getting your token
 
 open `https://discord.com` in a desktop browser → log in → `f12` → **network**
 tab → reload the page → click any request to `discord.com/api` → **request
@@ -69,7 +69,33 @@ headers** → copy the `authorization` value. never paste your token into random
 for the safest possible setup: keep `MODE=1` on github, and run game quests
 locally in client mode (below).
 
-## 🍏 local usage (windows, python 3.10+, zero dependencies)
+## 🌙 the daily quest cooldown
+
+Discord now puts an account on a **cooldown after it accepts its daily share of
+quests** — for most accounts that is three quests, and the cooldown lasts about
+24 hours from the completion that hit the limit.
+
+While the cooldown is on:
+
+- `GET /quests/@me` carries `quest_enrollment_blocked_until`
+- every new enrollment is refused with **404 code 260008 ("Unknown quest")**
+- progress on quests you already accepted still counts
+
+Orbital handles this by design, so a cooldown is a calm stop instead of a wall
+of errors:
+
+- it reads the cooldown **before** the run and exits with a clear message (the
+  workflow stays green — a cooldown is normal, not a failure)
+- it stops after `DAILY_CAP` completions (default `3`), before Discord closes
+  the door
+- if an enrollment is still refused mid-run, it re-reads the account state,
+  stops, and tells the webhook why
+- it spaces completions 4-6 minutes apart instead of firing them back to back
+
+rewards for quests that are already complete can always be claimed in the
+discord app, cooldown or not.
+
+## 🖥️ local usage (windows, python 3.10+, zero dependencies)
 
 ```powershell
 $env:DISCORD_TOKEN = "your token"
@@ -81,13 +107,16 @@ python main.py --human            # 1-3 random quests, 10-45 min apart
 python main.py --list             # just look, do nothing
 ```
 
-### 🍎 game quests: two ways
+useful flags: `--max-completions N` (stop after N completions, `0` = no cap),
+`--dump quests.json` (save the raw quest payload).
 
-- **client mode** (default when the discord desktop app is running): applequest
+### 🎮 game quests: two ways
+
+- **client mode** (default when the discord desktop app is running): orbital
   copies a tiny windows system file under the game's real `.exe` name and runs
   it hidden. your own discord client sees the "game" and reports the play time
   itself — no download, and it looks real to discord. **safest option.**
-- **rest mode** (automatic on github): applequest sends the "playing game x"
+- **rest mode** (automatic on github): orbital sends the "playing game x"
   heartbeats itself. works anywhere but is the most detectable technique.
 
 so: **discord open → game quests are safe; discord closed or github → consider
@@ -103,29 +132,28 @@ so: **discord open → game quests are safe; discord closed or github → consid
 | stream a game | ❌ impossible to fake — skipped |
 | earn an achievement | ❌ impossible / riskiest — skipped |
 
-## 🍏 troubleshooting
+## 🛠️ troubleshooting
 
 | problem | fix |
 |---|---|
 | `401 unauthorized` | token wrong or expired — grab a fresh one |
+| every enroll says `404 code=260008` | the account is on Discord's daily quest cooldown — wait for it to end |
+| `blocked new quest enrollment until ...` | same cooldown; nothing to fix, run again after that time |
 | workflow does nothing | check the actions log; missing `TOKEN` prints setup steps |
 | schedule stopped | github disables it after 60 idle days — push a commit |
 | game quest no progress (local) | discord desktop must be open + quest visible in your quests page |
 | claim hits a captcha | claim manually in the discord app |
 | everything broke overnight | discord changed its private api (happens) — run `python main.py --dump quests.json` and compare |
 
-## 🍎 credits
+## 📄 notes
 
-built on endpoint research from
-[orion](https://github.com/nyxxbit/discord-quest-completer) and the
-[github-actions selfbot architecture](https://github.com/aiko-chan-ai/Discord-Quest-Auto-Completion-Selfbot)
-by aiko-chan-ai, descending from [aamiaa's gist](https://gist.github.com/aamiaa/204cd9d42013ded9faf646fae7f89fbb).
-quest icons and names belong to discord; this project is not affiliated with them.
+quest icons and names belong to discord. this project is not affiliated with
+discord.
 
 ---
 
 <div align="center">
 
-*made with 🍎 by apple-ish*
+*made with 🛰️ by apple-ish*
 
 </div>

@@ -2,7 +2,7 @@
 
 Discord's desktop client detects "detectable" games by scanning running
 process image names against the executables it knows for each application.
-AppleQuest copies a harmless, long-running Windows system binary to a file
+Orbital copies a harmless, long-running Windows system binary to a file
 named exactly like the quest game's real executable and runs it; Discord's
 own client then believes the game is running and sends the quest heartbeats
 itself. No client patching, no injected state.
