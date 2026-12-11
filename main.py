@@ -1,4 +1,4 @@
-"""AppleQuest - complete Discord quests on your own account.
+"""Orbital - complete Discord quests on your own account.
 
 Local:
     python main.py                 interactive: list quests, pick, complete, claim
@@ -9,7 +9,8 @@ Local:
 CI (GitHub Actions):
     python main.py --ci            headless: run all eligible quests, notify
                                     WEBHOOK_URL, never prompt, never claim
-                                    (unless AUTO_CLAIM=1)
+                                    (unless AUTO_CLAIM=1), stop after
+                                    DAILY_CAP completions (default 3)
 
 Token lookup order: --token argument, DISCORD_TOKEN env, TOKEN env (the
 name GitHub Actions secrets use), then an interactive prompt (hidden).
@@ -23,18 +24,18 @@ import os
 import sys
 from pathlib import Path
 
-from applequest import __version__
-from applequest.api import ApiError, DiscordAPI
-from applequest.identity import Identity
-from applequest.runner import CLAIM_ASK, CLAIM_AUTO, CLAIM_NEVER, run
+from orbital import __version__
+from orbital.api import ApiError, DiscordAPI
+from orbital.identity import Identity
+from orbital.runner import CLAIM_ASK, CLAIM_AUTO, CLAIM_NEVER, DAILY_COMPLETION_CAP, run
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="applequest",
+        prog="orbital",
         description="Complete Discord quests on your own account (ToS-violating selfbot; use at your own risk).",
     )
-    parser.add_argument("--version", action="version", version=f"applequest {__version__}")
+    parser.add_argument("--version", action="version", version=f"orbital {__version__}")
     parser.add_argument("--token", help="Discord account token (prefer DISCORD_TOKEN / TOKEN env vars)")
     parser.add_argument("--list", action="store_true", help="list quests and exit")
     parser.add_argument("--all", action="store_true", help="run every eligible quest without prompting")
@@ -53,6 +54,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="day-skip probability in human mode, CI only (default 0.2)")
     parser.add_argument("--max-quests", type=int, default=3, metavar="N",
                         help="max quests per run in human mode (default 3)")
+    parser.add_argument("--max-completions", type=int, default=None, metavar="N",
+                        help=f"stop the run after N completed quests (CI default: {DAILY_COMPLETION_CAP}, "
+                             "0 disables the cap). Discord starts its daily quest cooldown once the "
+                             "account hits its limit.")
     parser.add_argument("--auto-claim", action="store_true", help="claim rewards without asking")
     parser.add_argument("--no-claim", action="store_true", help="never claim rewards")
     parser.add_argument("--dump", metavar="PATH", help="save the raw quest JSON to PATH")
@@ -65,14 +70,27 @@ def resolve_token(cli_token: str | None) -> str:
     token = token.strip().strip('"')
     if token:
         return token
-    print("AppleQuest needs your Discord account token.")
+    print("Orbital needs your Discord account token.")
     print("How to get it: open discord.com in your browser, F12 > Network, reload,")
     print("click any request to discord.com/api and copy the 'authorization' header.")
-    print("The token stays in memory only - AppleQuest never writes it to disk.")
+    print("The token stays in memory only - Orbital never writes it to disk.")
     token = getpass.getpass("token: ").strip().strip('"')
     if not token:
         raise SystemExit("[!] no token given")
     return token
+
+
+def resolve_completion_cap(args, ci: bool) -> int:
+    """Completion cap: --max-completions, then DAILY_CAP, then the CI default."""
+    if args.max_completions is not None:
+        return max(0, args.max_completions)
+    raw = (os.environ.get("DAILY_CAP") or "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            print(f"[!] DAILY_CAP={raw!r} is not a number, using the default")
+    return DAILY_COMPLETION_CAP if ci else 0
 
 
 def main() -> int:
@@ -86,6 +104,9 @@ def main() -> int:
     if args.max_quests < 1:
         print("[!] --max-quests must be at least 1")
         return 2
+    if args.max_completions is not None and args.max_completions < 0:
+        print("[!] --max-completions cannot be negative")
+        return 2
 
     ci = args.ci or os.environ.get("GITHUB_ACTIONS") == "true"
     notify_url = os.environ.get("WEBHOOK_URL") or None
@@ -97,7 +118,7 @@ def main() -> int:
     else:
         claim_mode = CLAIM_ASK
 
-    print("AppleQuest - Discord quest selfbot")
+    print("Orbital - Discord quest selfbot")
     print("[!] This automates your account, which violates Discord's Terms of")
     print("    Service. Discord has enforced against quest automation since")
     print("    April 2026 and can act on the whole account. You run this anyway.\n")
@@ -127,6 +148,7 @@ def main() -> int:
             skip_chance=args.skip_chance,
             max_quests=args.max_quests,
             only_video=args.only_video,
+            max_completions=resolve_completion_cap(args, ci),
         )
     except (KeyboardInterrupt, EOFError):
         print("\n[*] stopped")

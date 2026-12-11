@@ -1,6 +1,6 @@
 name: Quests
 
-# AppleQuest daily runner - see README for secret setup
+# Orbital daily runner - see README for secret setup
 
 on:
   workflow_dispatch: {}
@@ -48,6 +48,7 @@ jobs:
             echo "    MODE=1         only complete video quests (safest mode)"
             echo "    WEBHOOK_URL=... get notified on your phone when quests finish"
             echo "    AUTO_CLAIM=1   claim rewards automatically (captcha risk)"
+            echo "    DAILY_CAP=3    stop after N completions (default 3)"
             echo " 4. Re-run this workflow from the Actions tab"
             echo "=========================================="
             exit 1
@@ -56,12 +57,13 @@ jobs:
       - name: Random delay (breaks the every-fork-at-the-same-minute signature)
         run: sleep $((RANDOM % 2700))
 
-      - name: Run AppleQuest
+      - name: Run Orbital
         env:
           TOKEN: ${{ secrets.TOKEN }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           AUTO_CLAIM: ${{ secrets.AUTO_CLAIM }}
           MODE: ${{ secrets.MODE }}
+          DAILY_CAP: ${{ secrets.DAILY_CAP }}
         run: |
           if [ "$MODE" = "1" ]; then
             echo "[*] MODE=1 -> video-only mode (safest)"

@@ -75,7 +75,7 @@ class Task:
 
     @property
     def supported_group(self) -> str:
-        """Groups AppleQuest can drive standalone."""
+        """Groups Orbital can drive standalone."""
         return self.group in ("VIDEO", "GAME")
 
 
